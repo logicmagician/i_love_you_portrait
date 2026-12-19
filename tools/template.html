@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#050505">
+<title>I LOVE YOU — a portrait made of words</title>
+<style>
+:root{--bg:#050505;--ink:#f2f2f2;--dim:rgba(242,242,242,.5);--line:rgba(242,242,242,.26)}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;background:var(--bg);overflow:hidden;overscroll-behavior:none;touch-action:none;-webkit-user-select:none;user-select:none}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block;cursor:pointer;background:var(--bg)}
+.bar{position:fixed;left:0;right:0;bottom:0;display:flex;justify-content:center;gap:14px;padding:10px 12px calc(14px + env(safe-area-inset-bottom,0px));pointer-events:none}
+.bar button{pointer-events:auto;width:46px;height:46px;border-radius:50%;border:1px solid var(--line);background:rgba(5,5,5,.55);color:var(--ink);display:grid;place-items:center;padding:0;cursor:pointer;opacity:.62;transition:opacity .2s,border-color .2s,transform .15s}
+.bar button:hover,.bar button:focus-visible{opacity:1;border-color:var(--ink)}
+.bar button:active{transform:scale(.92)}
+.bar button:focus-visible{outline:2px solid var(--ink);outline-offset:3px}
+.bar button[aria-pressed="true"]{opacity:1;border-color:var(--ink)}
+.bar svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+.hint{position:fixed;top:calc(14px + env(safe-area-inset-top,0px));left:0;right:0;text-align:center;font:500 12.5px/1.4 "Helvetica Neue",Arial,sans-serif;letter-spacing:.02em;color:var(--dim);pointer-events:none;opacity:0;transition:opacity .9s}
+.hint.on{opacity:1}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+</style>
+</head>
+<body>
+<canvas id="c" role="img" aria-label="A portrait of a smiling woman resting her cheek on her hand, built entirely from the words I love you and heart symbols"></canvas>
+<div class="hint" id="hint">Tap to pause. Double-tap to move closer.</div>
+<div class="bar">
+  <button id="bPlay" aria-label="Pause" title="Pause / resume"><svg viewBox="0 0 24 24" id="iPlay"><path d="M8 5v14M16 5v14"/></svg></button>
+  <button id="bZoom" aria-label="Closer view" aria-pressed="false" title="Closer portrait view"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5M11 8v6M8 11h6"/></svg></button>
+  <button id="bReset" aria-label="Replay animation" title="Replay"><svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 2.6-5.9M4 4v4.5h4.5"/></svg></button>
+</div>
+<div class="sr" aria-live="polite" id="live"></div>
+<script>
+(()=>{
+"use strict";
+/* ---------- precomputed particle data: x,y (u16 /8 image px), cell px, tone, glyph. No photo is embedded. ---------- */
+const DATA="%%DATA%%";
+const IW=%%IW%%, IH=%%IH%%;
+const TOTAL=15.2;                       // seconds until the portrait is complete
+const FONT='"Helvetica Neue","Arial Black",Arial,"Segoe UI",Roboto,sans-serif';
+const TXT=["I LOVE YOU","LOVE","YOU","I","L","O","V","E","Y","U"];
+const TIERS=[5,7,10,14,20,28,40,56];
+
+const cv=document.getElementById('c'), ctx=cv.getContext('2d',{alpha:false});
+const $=id=>document.getElementById(id);
+let W=0,H=0,dpr=1,quality=1,scale=1,ox=0,oy=0,fx=0,fy=0,cxm=0,cym=0;
+
+/* ---------- decode ---------- */
+const raw=atob(DATA), N=(raw.length/7)|0;
+const ix=new Float32Array(N), iy=new Float32Array(N), cell=new Float32Array(N), tone=new Float32Array(N), gly=new Uint8Array(N);
+for(let i=0,p=0;i<N;i++,p+=7){
+  ix[i]=(raw.charCodeAt(p)|raw.charCodeAt(p+1)<<8)/8;
+  iy[i]=(raw.charCodeAt(p+2)|raw.charCodeAt(p+3)<<8)/8;
+  cell[i]=raw.charCodeAt(p+4); tone[i]=raw.charCodeAt(p+5)/255; gly[i]=raw.charCodeAt(p+6);
+}
+function rng(a){return()=>{a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+const R=rng(20260101);
+
+/* ---------- per-particle animation parameters (precomputed once) ---------- */
+const tx=new Float32Array(N), ty=new Float32Array(N), fs=new Float32Array(N);
+const birth=new Float32Array(N), dur=new Float32Array(N), lnS=new Float32Array(N), swirl=new Float32Array(N);
+const jx=new Float32Array(N), jy=new Float32Array(N), zf=new Float32Array(N), baseA=new Float32Array(N);
+const heroOf=new Int16Array(N).fill(-1);
+for(let i=0;i<N;i++){
+  const rank=cell[i]>=16?.2:cell[i]>=8?.65:1;
+  birth[i]=2.7+7.2*(.22*rank+.78*R());
+  dur[i]=3.0+1.7*R();
+  lnS[i]=Math.log(2.4+4.6*R());
+  swirl[i]=(R()-.5)*1.3;
+  jx[i]=(R()-.5)*.35; jy[i]=(R()-.5)*.35;
+  zf[i]=.35+.65*R();
+  baseA[i]=.04+.96*Math.pow(tone[i],1.05);
+}
+
+/* ---------- hero typography (stage 1): large words & hearts that shrink into real portrait positions ---------- */
+const HERO=[
+ {g:0,x:.5,y:.235,w:.95,a:1,r:-2},{g:1,x:.5,y:.425,w:.88,a:1,r:1.5},{g:2,x:.5,y:.615,w:.68,a:1,r:-1},
+ {g:10,x:.14,y:.075,w:.15,a:1,r:-12},{g:12,x:.86,y:.095,w:.13,a:1,r:10},{g:11,x:.5,y:.075,w:.1,a:.9,r:0},
+ {g:13,x:.17,y:.80,w:.17,a:1,r:8},{g:14,x:.80,y:.79,w:.15,a:1,r:-6},{g:10,x:.5,y:.82,w:.2,a:1,r:0},
+ {g:11,x:.1,y:.44,w:.11,a:.8,r:-8},{g:10,x:.91,y:.60,w:.1,a:.8,r:9},{g:12,x:.9,y:.33,w:.08,a:.7,r:-5}
+];
+{ const r=rng(99);
+  for(let k=0;k<30;k++){
+    const word=r()<.5;
+    HERO.push({g:word?[0,1,2][(r()*3)|0]:10+((r()*5)|0),x:.05+.9*r(),y:.03+.92*r(),w:word?.22+.3*r():.05+.08*r(),a:.17+.28*r(),r:(r()-.5)*24,dim:1});
+  }
+}
+const NH=HERO.length;
+const hLeaf=new Int32Array(NH), hb=new Float32Array(NH), hd=new Float32Array(NH), hph=new Float32Array(NH);
+{ // choose one fine, bright leaf per coarse grid cell; assign heroes in reading order to avoid path crossings
+  const gx=6, gy=8, best=new Array(gx*gy).fill(-1), bs=new Array(gx*gy).fill(-1);
+  const rr=rng(5);
+  for(let i=0;i<N;i++){ if(cell[i]>16||tone[i]<.32) continue;
+    const c=Math.min(gx-1,(ix[i]/IW*gx)|0)+gx*Math.min(gy-1,(iy[i]/IH*gy)|0), s=rr(); if(s>bs[c]){bs[c]=s;best[c]=i}}
+  let cand=best.filter(v=>v>=0);
+  const rs=rng(11); cand.sort(()=>rs()-.5); cand=cand.slice(0,NH);
+  cand.sort((a,b)=>(((iy[a]/IH*5)|0)-((iy[b]/IH*5)|0))||(ix[a]-ix[b]));
+  const order=HERO.map((h,i)=>i).slice(0,cand.length).sort((a,b)=>(((HERO[a].y*5)|0)-((HERO[b].y*5)|0))||(HERO[a].x-HERO[b].x));
+  const rh=rng(31);
+  order.forEach((hi,k)=>{ hLeaf[hi]=cand[k]; heroOf[cand[k]]=hi; });
+  for(let h=0;h<NH;h++){
+    const main=h<3;
+    hb[h]=main?2.2+.5*h:2.0+1.6*rh(); hd[h]=main?7.4-.4*h:6+2*rh(); hph[h]=rh()*6.28;
+    if(heroOf[hLeaf[h]]!==h) hLeaf[h]=-1;   // fewer leaves than heroes (not expected)
+    else gly[hLeaf[h]]=HERO[h].g;
+  }
+}
+
+/* ---------- glyph drawing (vector hearts, text words) ---------- */
+const HP=[]; for(let k=0;k<36;k++){const t=k/36*6.2832;HP.push([16*Math.pow(Math.sin(t),3)/34,-(13*Math.cos(t)-5*Math.cos(2*t)-2*Math.cos(3*t)-Math.cos(4*t)+2.5)/34])}
+function heart(c,s,ox_=0,oy_=0,rot=0){c.beginPath();const co=Math.cos(rot),si=Math.sin(rot);for(let k=0;k<36;k++){const x=HP[k][0]*s,y=HP[k][1]*s;const X=x*co-y*si+ox_,Y=x*si+y*co+oy_;k?c.lineTo(X,Y):c.moveTo(X,Y)}c.closePath()}
+const ASP=[];
+function measure(){ctx.font=`900 100px ${FONT}`;for(let g=0;g<10;g++)ASP[g]=ctx.measureText(TXT[g]).width/100;for(let g=10;g<15;g++)ASP[g]=1}
+/* f = nominal size in px. Text: font size f. Hearts: ~0.9f wide. Draws centred on (0,0) in current fill style. */
+function drawGlyph(c,g,f){
+  if(g<10){c.font=`900 ${f}px ${FONT}`;c.textAlign='center';c.textBaseline='middle';c.fillText(TXT[g],0,f*.04);return}
+  const s=f*1.02;
+  if(g===10){heart(c,s);c.fill()}
+  else if(g===11){c.lineWidth=Math.max(.9,s*.11);c.lineJoin='round';c.strokeStyle=c.fillStyle;heart(c,s*.9);c.stroke()}
+  else if(g===12){heart(c,s*1.1);c.fill();c.globalCompositeOperation='destination-out';heart(c,s*.34,-s*.2,-s*.2);c.fill();c.globalCompositeOperation='source-over'}
+  else if(g===13){heart(c,s*.86,s*.06,0,-.32);c.fill();c.lineWidth=Math.max(.9,s*.07);c.lineCap='round';c.strokeStyle=c.fillStyle;c.beginPath();c.moveTo(-s*.44,s*.28);c.quadraticCurveTo(-s*.62,s*.5,-s*.34,s*.46);c.stroke()}
+  else {const w=s*.12;c.beginPath();c.moveTo(-s*.12-w,-s*.45);c.lineTo(-s*.12+w,-s*.45);c.lineTo(-s*.12+w*.55,s*.02);c.lineTo(-s*.12-w*.55,s*.02);c.closePath();c.fill();heart(c,s*.5,s*.1,s*.26);c.fill()}
+}
+const KF=new Float32Array(15).fill(1);
+function inkEqualise(){ // measure how much of its em-box each glyph fills, then size glyphs so they deposit similar ink
+  const S=64,c=document.createElement('canvas');c.width=c.height=S;const x=c.getContext('2d',{willReadFrequently:true});const ink=[];
+  for(let g=3;g<15;g++){x.clearRect(0,0,S,S);x.save();x.translate(S/2,S/2);x.fillStyle='#fff';drawGlyph(x,g,40);x.restore();
+    const d=x.getImageData(0,0,S,S).data;let a=0;for(let p=3;p<d.length;p+=4)a+=d[p];ink[g]=a/255/(40*40)}
+  const ref=.52;for(let g=3;g<15;g++)KF[g]=Math.max(.8,Math.min(1.55,Math.sqrt(ref/Math.max(ink[g],.05))));
+}
+const spr=new Array(15*TIERS.length);
+function sprite(g,t){
+  const key=g*TIERS.length+t; let s=spr[key]; if(s) return s;
+  const f=TIERS[t], w=Math.ceil((g<10?ASP[g]*f:f*1.2)+6), h=Math.ceil(f*1.25+6);
+  const c=document.createElement('canvas'); c.width=w; c.height=h; const x=c.getContext('2d');
+  x.translate(w/2,h/2); x.fillStyle='#fff'; drawGlyph(x,g,f);
+  return spr[key]={c,w,h};
+}
+function tierFor(f){let b=0,bd=1e9;for(let t=0;t<TIERS.length;t++){const d=Math.abs(Math.log(f/TIERS[t]));if(d<bd){bd=d;b=t}}return b}
+
+/* ---------- layout ---------- */
+function layout(){
+  const vw=innerWidth, vh=innerHeight, reserve=78;
+  dpr=Math.max(1,Math.min(devicePixelRatio||1,2.5))*quality;
+  W=vw;H=vh; cv.width=Math.round(W*dpr); cv.height=Math.round(H*dpr);
+  const availH=H-reserve-10;
+  scale=Math.min(W/IW,availH/IH);
+  ox=(W-IW*scale)/2; oy=Math.max(8,(availH-IH*scale)/2+4);
+  cxm=W/2; cym=H/2;
+  fx=ox+IW*.50*scale; fy=oy+IH*.35*scale;       // focus for close-up (face / hand)
+  for(let i=0;i<N;i++){
+    tx[i]=ox+ix[i]*scale; ty[i]=oy+iy[i]*scale;
+    let f=cell[i]*scale*(1.0+.22*tone[i])*1.1;
+    if(gly[i]>=3) f*=KF[gly[i]];
+    if(gly[i]<3) f=Math.min(f,cell[i]*scale*2.7/ASP[gly[i]]);
+    fs[i]=f;
+  }
+  heroBase=Math.min(W,H*.6);
+  dirty=true;
+}
+let heroBase=1;
+
+/* ---------- state ---------- */
+let T=0, playing=true, dirty=true, closeT=0, closeOn=false, panX=0, panY=0, mx=0,my=0,smx=0,smy=0, last=performance.now(), finished=false;
+const ease3=u=>u<.5?4*u*u*u:1-Math.pow(-2*u+2,3)/2;
+const outC=u=>1-Math.pow(1-u,3);
+const cl=(v,a,b)=>v<a?a:v>b?b:v;
+const ZMAX=2.4;
+
+function render(){
+  ctx.globalCompositeOperation='source-over'; ctx.globalAlpha=1; ctx.fillStyle='#050505'; ctx.fillRect(0,0,cv.width,cv.height);
+  const k=closeT*closeT*(3-2*closeT), Z=1+(ZMAX-1)*k;
+  const pcx=fx+(cxm-fx)*k+panX*k, pcy=fy+(cym-fy)*k+panY*k;
+  const par=(W<600?6:13), pxs=smx*par, pys=smy*par;
+  // heroes first (behind), then bulk
+  const dpz=dpr;
+  for(let h=0;h<NH;h++){
+    const H0=HERO[h], li=hLeaf[h]; if(li<0) continue;
+    const u=cl((T-hb[h])/hd[h],0,1), e=ease3(u), es=ease3(cl(u*1.06,0,1));
+    const s0=(H0.g<10?H0.w*heroBase/ASP[H0.g]:H0.w*heroBase/1.02), s1=fs[li];
+    const size=Math.exp(Math.log(s0)*(1-es)+Math.log(s1)*es);
+    const sx=H0.x*W, sy=H0.y*H, idle=(1-e)*Math.sin(T*.7+hph[h]);
+    let x=sx+(tx[li]-sx)*e+idle*4, y=sy+(ty[li]-sy)*e+idle*3;
+    const rot=(H0.r*Math.PI/180)*(1-e);
+    const a=(H0.a+(baseA[li]-H0.a)*e);
+    const z=zf[li]*(1+Math.log(size/s1)*.6);
+    x+=pxs*z; y+=pys*z;
+    x=(x-fx)*Z+pcx; y=(y-fy)*Z+pcy;
+    const f=size*Z*dpz; if(f<2) continue;
+    ctx.globalAlpha=cl(a,0,1);
+    if(f>60||H0.g>=10&&f>40){
+      ctx.save(); ctx.translate(x*dpz,y*dpz); ctx.rotate(rot); ctx.fillStyle='#fff'; drawGlyph(ctx,H0.g,f); ctx.restore();
+    } else if(rot!==0&&f>26){
+      ctx.save(); ctx.translate(x*dpz,y*dpz); ctx.rotate(rot); ctx.fillStyle='#fff'; drawGlyph(ctx,H0.g,f); ctx.restore();
+    } else {
+      const t=tierFor(f), sp=sprite(H0.g,t), kk=f/TIERS[t]; ctx.drawImage(sp.c,x*dpz-sp.w*kk/2,y*dpz-sp.h*kk/2,sp.w*kk,sp.h*kk);
+    }
+  }
+  ctx.globalAlpha=1;
+  const mar=40;
+  for(let i=0;i<N;i++){
+    if(heroOf[i]>=0) continue;
+    const u=(T-birth[i])/dur[i]; if(u<=0) continue;
+    let x,y,size,a;
+    if(u>=1){ x=tx[i];y=ty[i];size=fs[i];a=baseA[i]; x+=pxs*zf[i]; y+=pys*zf[i]; }
+    else{
+      const e=outC(u), s=Math.exp(lnS[i]*(1-e));
+      const ang=swirl[i]*(1-e), co=Math.cos(ang), si=Math.sin(ang);
+      const dx=(tx[i]-cxm)*s, dy=(ty[i]-cym)*s;
+      x=cxm+dx*co-dy*si+jx[i]*W*(1-e)*s*.5; y=cym+dx*si+dy*co+jy[i]*H*(1-e)*s*.5;
+      size=fs[i]*s;
+      a=baseA[i]*cl(u*3.2,0,1)*(1-.45*(1-e));
+      const z=zf[i]*(1+(s-1)*.5); x+=pxs*z; y+=pys*z;
+    }
+    x=(x-fx)*Z+pcx; y=(y-fy)*Z+pcy;
+    if(x<-mar||y<-mar||x>W+mar||y>H+mar) continue;
+    const f=size*Z*dpz; if(f<2.4||a<.035) continue;
+    ctx.globalAlpha=a;
+    const g=gly[i];
+    if(f>62){ ctx.save(); ctx.translate(x*dpz,y*dpz); ctx.fillStyle='#fff'; drawGlyph(ctx,g,f); ctx.restore(); }
+    else{ const t=tierFor(f), sp=sprite(g,t), kk=f/TIERS[t]; ctx.drawImage(sp.c,x*dpz-sp.w*kk/2,y*dpz-sp.h*kk/2,sp.w*kk,sp.h*kk); }
+  }
+  ctx.globalAlpha=1;
+}
+
+/* ---------- loop ---------- */
+let slow=0, frames=0, accum=0;
+function frame(now){
+  requestAnimationFrame(frame);
+  let dt=Math.min(.05,(now-last)/1000); last=now;
+  let need=dirty;
+  if(playing&&T<TOTAL){ T=Math.min(TOTAL,T+dt); need=true; if(T>=TOTAL&&!finished){finished=true;$('live').textContent='Portrait complete';} }
+  const tgt=closeOn?1:0;
+  if(Math.abs(closeT-tgt)>.001){ closeT+=(tgt-closeT)*Math.min(1,dt*6); if(Math.abs(closeT-tgt)<.002) closeT=tgt; need=true; }
+  const ax=mx-smx, ay=my-smy;
+  if(Math.abs(ax)>.002||Math.abs(ay)>.002){ smx+=ax*Math.min(1,dt*5); smy+=ay*Math.min(1,dt*5); need=true; }
+  if(!need) return;
+  dirty=false;
+  const t0=performance.now(); render(); const rt=performance.now()-t0;
+  // adaptive quality: lower the pixel ratio if the animation can't hold ~40fps
+  if(playing&&T<TOTAL&&T>1){ accum+=dt*1000; frames++; if(frames===20){ const avg=accum/20; accum=0; frames=0; if(avg>24&&quality>.5){quality=Math.max(.5,quality*.8);layout();} } }
+}
+
+/* ---------- interaction ---------- */
+function setPlaying(p){playing=p;$('bPlay').setAttribute('aria-label',p?'Pause':'Resume');$('iPlay').innerHTML=p?'<path d="M8 5v14M16 5v14"/>':'<path d="M8 5l11 7-11 7z"/>';last=performance.now();dirty=true}
+function togglePlay(){ if(T>=TOTAL&&playing){return} setPlaying(!playing) }
+function setClose(on){closeOn=on;if(!on){panX=panY=0}$('bZoom').setAttribute('aria-pressed',on);$('bZoom').setAttribute('aria-label',on?'Back to full portrait':'Closer view');dirty=true}
+function reset(){T=0;finished=false;setClose(false);setPlaying(true);hint(true)}
+$('bPlay').onclick=e=>{e.stopPropagation(); if(T>=TOTAL) return; setPlaying(!playing)};
+$('bZoom').onclick=e=>{e.stopPropagation(); setClose(!closeOn)};
+$('bReset').onclick=e=>{e.stopPropagation(); reset()};
+let down=null, tapT=0, tapTimer=0;
+cv.addEventListener('pointerdown',e=>{cv.setPointerCapture(e.pointerId);down={x:e.clientX,y:e.clientY,px:panX,py:panY,t:performance.now(),moved:false}});
+cv.addEventListener('pointermove',e=>{
+  if(e.pointerType==='mouse'){ mx=(e.clientX/W-.5)*2; my=(e.clientY/H-.5)*2; }
+  if(down){ const dx=e.clientX-down.x, dy=e.clientY-down.y;
+    if(Math.hypot(dx,dy)>8) down.moved=true;
+    if(down.moved&&closeOn){ const lim=Math.max(W,H)*.9; panX=cl(down.px+dx,-lim,lim); panY=cl(down.py+dy,-lim,lim); dirty=true; } }
+});
+cv.addEventListener('pointerleave',e=>{ if(e.pointerType==='mouse'){mx=0;my=0} });
+cv.addEventListener('pointerup',e=>{
+  if(!down) return; const d=down; down=null;
+  if(d.moved||performance.now()-d.t>400) return;
+  const now=performance.now();
+  if(now-tapT<300){ clearTimeout(tapTimer); tapT=0; setClose(!closeOn); }
+  else { tapT=now; tapTimer=setTimeout(()=>{ if(T<TOTAL) setPlaying(!playing); },290); }
+  hint(false);
+});
+cv.addEventListener('pointercancel',()=>{down=null});
+addEventListener('keydown',e=>{ if(e.code==='Space'){e.preventDefault(); if(T<TOTAL) setPlaying(!playing)} else if(e.key==='z') setClose(!closeOn); else if(e.key==='r') reset(); });
+let rz=0; addEventListener('resize',()=>{clearTimeout(rz);rz=setTimeout(layout,80)});
+addEventListener('orientationchange',()=>setTimeout(layout,200));
+const hintEl=$('hint'); let hintTimer=0;
+function hint(on){clearTimeout(hintTimer);hintEl.classList.toggle('on',on);if(on)hintTimer=setTimeout(()=>hintEl.classList.remove('on'),4800)}
+
+/* ---------- boot ---------- */
+measure(); inkEqualise(); layout();
+const qs=new URLSearchParams(location.search);
+if(qs.has('t')){ T=Math.min(TOTAL,parseFloat(qs.get('t'))||0); playing=false; }   // deterministic frames for testing
+else if(matchMedia('(prefers-reduced-motion: reduce)').matches){ T=TOTAL; finished=true; }
+if(qs.get('zoom')==='1'){closeOn=true;closeT=1}
+window.__portrait={setT(t){T=t;dirty=true},get count(){return N},render};
+hint(true);
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
